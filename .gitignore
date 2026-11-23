@@ -41,3 +41,8 @@ google-services.json
 
 # Wallbox service guides (third-party, kept locally only)
 docs/datasheets/wallbox/
+
+# STM32CubeIDE build output and local backups of edited files
+firmware/stm32/**/Debug/
+firmware/stm32/**/Release/
+firmware/stm32/backup/
