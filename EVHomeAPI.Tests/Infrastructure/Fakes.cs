@@ -51,11 +51,13 @@ public sealed class FakeNotifier : INotifier
 public sealed class FakeEvocppHandler : HttpMessageHandler
 {
     public string? LastPath { get; private set; }
+    public string? LastAdminKey { get; private set; }
     public string  Body     { get; set; } = "{\"ocppId\":\"30011\",\"firmwareVersion\":\"6.7.38\"}";
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         LastPath = request.RequestUri!.AbsolutePath;
+        LastAdminKey = request.Headers.TryGetValues("X-Admin-Key", out var k) ? k.FirstOrDefault() : null;
         return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
         {
             Content = new StringContent(Body, System.Text.Encoding.UTF8, "application/json"),

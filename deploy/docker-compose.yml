@@ -3,6 +3,7 @@
 # Lives on the Pi at ~/NablaHome/docker-compose.yml (copied by CI).
 # Secrets come from ~/NablaHome/.env (upserted by CI from GitHub Secrets):
 #   HOME_DB_PASSWORD, HOME_RABBITMQ_PASSWORD, HOME_TRACE_DOWNLOAD_KEY  (evocpp workflow)
+#   (evocpp also reads HOME_ADMIN_KEY, written by the evhomeapi workflow)
 #   HOME_DB_PASSWORD, HOME_RABBITMQ_PASSWORD, HOME_JWT_KEY, HOME_ADMIN_KEY,
 #   HOME_FCM_SERVICE_ACCOUNT_B64 (optional; empty = no push)        (evhomeapi workflow)
 #
@@ -82,6 +83,8 @@ services:
       - RabbitMQ__Password=${HOME_RABBITMQ_PASSWORD}
       - RabbitMQ__VirtualHost=/home
       - Trace__DownloadKey=${HOME_TRACE_DOWNLOAD_KEY:-}
+      # Header X-Admin-Key for /api/admin/* (same key as home-api). Empty = admin REST closed (401).
+      - AdminKey=${HOME_ADMIN_KEY:-}
       - Trace__Level=1
       - Tracing__MinPersistLevel=Info
     volumes:

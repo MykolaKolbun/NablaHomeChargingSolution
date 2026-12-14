@@ -260,3 +260,20 @@ Format: one section per item. Status: `idea` → `planned` → `applied (commit/
   whitelisted call like EVOCPP's `command.dev.call`.
 - **Reference here:** EVOCPP `DevCalls` (`Reset` whitelisted; add `ChangeAvailability` there too).
 - **Found:** 2026-11-07.
+
+## CB-015 · OCPP_RD admin REST is open to the internet (no auth) — SECURITY
+- **Target:** `OCPP_RD/OCPPServer/Program.cs` (+ `EVChargingApi` `OcppServer` HttpClient, `docker-compose.yml`)
+- **Status:** open, high priority
+- **Why:** `ocpp.alternatiview.com.ua` → `localhost:8082` (Cloudflare tunnel; the container also publishes `8082` on all
+  interfaces). `/api/admin/plugs`, `/plugs/{id}`, `PUT /plugs/{id}`, `GET/POST /plugs/{id}/config`
+  (ChangeConfiguration — e.g. rewrite a charger's `ConnectionUrl`), `POST /plugs/{id}/diagnostics` (upload to any URL),
+  `/error-logs`, `PATCH /error-logs/{id}/solve` have no auth. 2026-12-15: `GET /api/admin/plugs` and
+  `/api/admin/error-logs` from the internet → 200. Traces use `key != config[...]` (not constant-time; with an unset
+  key `?key=` may pass).
+- **Callers to keep working:** `EVChargingApi` `AdminController` proxies over `http://ocpp:8080` (client `OcppServer`);
+  the admin panel is documented to go through that proxy only; the skill uses `http://127.0.0.1:8082/.../config` on the Pi.
+- **Fix:** port EVOCPP's `AdminKeyMiddleware` (header `X-Admin-Key`, constant-time, fail-closed, raw path + matched
+  route, traces keep `?key=` via the same compare); `AdminKey` from `.env` into both `ocpp` and `api`; the `OcppServer`
+  client sends the header; update the skill's curl example. Optionally bind `8082` to `127.0.0.1`.
+- **Reference here:** `EVOCPP/OCPPServer/AdminKeyMiddleware.cs`, `EVOCPP.Tests/AdminKeyMiddlewareTests.cs`.
+- **Found:** 2026-12-14/15, security review of EVOCPP.

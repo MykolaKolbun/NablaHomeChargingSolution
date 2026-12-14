@@ -472,7 +472,7 @@ Minimal payload shape is validated (e.g. `Reset.type` ∈ Soft/Hard). Publishes 
 
 ## 5. REST API
 
-Base URL depends on deployment. All admin endpoints require the request origin to be `https://admin.alternatiview.com.ua` (CORS policy).
+Base URL depends on deployment. All `/api/admin/*` endpoints (except `/api/admin/traces*`, which use `?key=` = `Trace:DownloadKey`) require header `X-Admin-Key` equal to config `AdminKey` (`HOME_ADMIN_KEY`, same key as EVHomeAPI); missing/wrong key or no `AdminKey` configured → `401`. CORS additionally limits browser origins to `https://admin.alternatiview.com.ua`.
 
 ### 5.1 List All Plugs
 

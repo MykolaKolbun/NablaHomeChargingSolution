@@ -149,6 +149,7 @@ await RabbitMqPublisher.ConfigureAsync(
 // ── Middleware ──────────────────────────────────────────────────────────────────
 app.UseCors();
 app.UseWebSockets();   // must be before MapXxx so WebSocket upgrades are handled
+app.UseMiddleware<AdminKeyMiddleware>(); // /api/admin/* needs header X-Admin-Key = AdminKey (traces keep ?key=)
 
 // ── WebSocket endpoint: OCPP charger connections ───────────────────────────────
 // Each charger connects to /ws/{its-stationId} and stays connected indefinitely.
@@ -450,7 +451,7 @@ app.MapPatch("/api/admin/error-logs/{id}/solve", async (int id, ChargingDBContex
 /// </summary>
 app.MapGet("/api/admin/traces", (string? key, IConfiguration config) =>
 {
-    if (key != config["Trace:DownloadKey"])
+    if (!AdminKeyMiddleware.IsAuthorized(key, config["Trace:DownloadKey"]))
         return Results.Unauthorized();
 
     var files = OcppTrace.GetFileList()
@@ -471,7 +472,7 @@ app.MapGet("/api/admin/traces", (string? key, IConfiguration config) =>
 /// </summary>
 app.MapGet("/api/admin/traces/{filename}", (string filename, string? key, IConfiguration config) =>
 {
-    if (key != config["Trace:DownloadKey"])
+    if (!AdminKeyMiddleware.IsAuthorized(key, config["Trace:DownloadKey"]))
         return Results.Unauthorized();
 
     var path = OcppTrace.GetFilePath(filename);

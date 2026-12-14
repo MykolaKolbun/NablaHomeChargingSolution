@@ -109,6 +109,7 @@ public class DevToolsTests
         var res = await owner.GetAsync($"/api/stations/{id}/dev/charger");
         Assert.Equal(HttpStatusCode.OK, res.StatusCode);
         Assert.Equal("/api/admin/plugs/30011", f.Evocpp.LastPath);
+        Assert.Equal(ApiFactory.AdminKey, f.Evocpp.LastAdminKey);
         Assert.Contains("6.7.38", await res.Content.ReadAsStringAsync());
     }
 

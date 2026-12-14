@@ -52,6 +52,9 @@ builder.Services.AddHttpClient("evocpp", c =>
 {
     c.BaseAddress = new Uri(devTools.EvocppBaseUrl);
     c.Timeout     = TimeSpan.FromSeconds(10);
+    // EVOCPP's /api/admin/* requires the same admin key (HOME_ADMIN_KEY).
+    if (!string.IsNullOrEmpty(config["AdminKey"]))
+        c.DefaultRequestHeaders.Add(AdminKeyAttribute.HeaderName, config["AdminKey"]);
 });
 builder.Services.AddHostedService<OcppEventConsumer>();
 builder.Services.AddHostedService<StaleSessionWatchdog>();
