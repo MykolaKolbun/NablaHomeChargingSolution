@@ -19,7 +19,7 @@ public static class DevCallActions
     public static readonly IReadOnlySet<string> Allowed = new HashSet<string>(StringComparer.Ordinal)
     {
         "GetConfiguration", "ChangeConfiguration", "TriggerMessage", "DataTransfer", "Reset",
-        "UnlockConnector", "ClearCache", "GetCompositeSchedule", "GetLocalListVersion",
+        "UnlockConnector", "ClearCache", "GetCompositeSchedule", "GetLocalListVersion", "UpdateFirmware",
     };
 }
 

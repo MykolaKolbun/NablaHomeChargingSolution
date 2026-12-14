@@ -464,7 +464,8 @@ Raw OCPP call for development / diagnostics. camelCase.
 ```
 
 Whitelisted actions (`DevCalls.AllowedActions`): `GetConfiguration`, `ChangeConfiguration`, `TriggerMessage`,
-`DataTransfer`, `Reset`, `UnlockConnector`, `ClearCache`, `GetCompositeSchedule`, `GetLocalListVersion`.
+`DataTransfer`, `Reset`, `UnlockConnector`, `ClearCache`, `GetCompositeSchedule`, `GetLocalListVersion`,
+`UpdateFirmware` (`location` must be https, `retrieveDate` ISO; image served by EVOCPP at `/fw/{key}/{file}.bin`).
 Transaction and charging-profile actions are deliberately excluded — they have validated commands of their own.
 Minimal payload shape is validated (e.g. `Reset.type` ∈ Soft/Hard). Publishes `charger.dev.call.response`.
 

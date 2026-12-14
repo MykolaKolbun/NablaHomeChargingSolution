@@ -170,6 +170,10 @@ namespace OCPPServer.OCPP1._6_Models
                         await HandleDataTransfer(socket, messageId, payloadCall, connectorId);
                         break;
 
+                    case "FirmwareStatusNotification":
+                        await HandleFirmwareStatusNotification(socket, messageId, payloadCall, connectorId);
+                        break;
+
                     default:
                         await SendCallError(socket, messageId, "NotSupported",
                             $"Action {action} not supported");
@@ -747,6 +751,17 @@ namespace OCPPServer.OCPP1._6_Models
             await SendCallResult(socket, messageId, new JObject());
 
             _ = RabbitMqPublisher.PublishDiagnosticsStatusAsync(stationId, statusStr);
+        }
+
+        /// <summary>
+        /// Progress of an UpdateFirmware (Downloading, Downloaded, Installing, Installed, *Failed, Idle).
+        /// OCPP 1.6: answer with an empty CALLRESULT. Logged only (Info, so it is persisted in the traces).
+        /// </summary>
+        public async Task HandleFirmwareStatusNotification(WebSocket socket, string messageId, JObject payload, string stationId)
+        {
+            var statusStr = payload["status"]?.Value<string>() ?? "";
+            _tracer.Info("Firmware", $"{stationId}: FirmwareStatusNotification status={statusStr}", chargePointId: stationId);
+            await SendCallResult(socket, messageId, new JObject());
         }
 
         /// <summary>

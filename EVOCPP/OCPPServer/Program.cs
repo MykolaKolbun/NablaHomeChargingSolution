@@ -441,6 +441,17 @@ app.MapPatch("/api/admin/error-logs/{id}/solve", async (int id, ChargingDBContex
     return Results.Ok(new { entry.Id, entry.IsSolved, entry.SolvedAt });
 });
 
+// ── Firmware images for UpdateFirmware (OTA) ───────────────────────────────────
+// GET /fw/{key}/{file}.bin — see FirmwareFiles. The charger gets this URL in UpdateFirmware.location.
+app.MapGet(FirmwareFiles.RouteTemplate, (string key, string filename, IConfiguration config) =>
+{
+    var path = FirmwareFiles.Resolve(key, filename, config["Firmware:DownloadKey"],
+                                     config["Firmware:Directory"] ?? "/app/firmware");
+    if (path is null) return Results.NotFound();
+    OcppTrace.Msg("Firmware", $"Serving {filename} ({new FileInfo(path).Length} bytes)");
+    return Results.File(path, contentType: "application/octet-stream", fileDownloadName: filename);
+});
+
 // ── REST API: trace file access ────────────────────────────────────────────────
 // Protected by ?key= query parameter (set Trace:DownloadKey in appsettings.json).
 // Accessible at app.alternatiview.com.ua/api/admin/traces/...

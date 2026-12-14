@@ -4,6 +4,8 @@
 # Secrets come from ~/NablaHome/.env (upserted by CI from GitHub Secrets):
 #   HOME_DB_PASSWORD, HOME_RABBITMQ_PASSWORD, HOME_TRACE_DOWNLOAD_KEY  (evocpp workflow)
 #   (evocpp also reads HOME_ADMIN_KEY, written by the evhomeapi workflow)
+#   HOME_FIRMWARE_KEY — key in the OTA firmware URL /fw/{key}/{file}.bin; set by hand on the Pi,
+#   empty = OTA download off. Images: ~/NablaHome/firmware (scp; see firmware/esp32/ota/README.md)
 #   HOME_DB_PASSWORD, HOME_RABBITMQ_PASSWORD, HOME_JWT_KEY, HOME_ADMIN_KEY,
 #   HOME_FCM_SERVICE_ACCOUNT_B64 (optional; empty = no push)        (evhomeapi workflow)
 #
@@ -85,10 +87,13 @@ services:
       - Trace__DownloadKey=${HOME_TRACE_DOWNLOAD_KEY:-}
       # Header X-Admin-Key for /api/admin/* (same key as home-api). Empty = admin REST closed (401).
       - AdminKey=${HOME_ADMIN_KEY:-}
+      # OTA firmware images, GET /fw/{key}/{file}.bin (FirmwareFiles.cs). Empty key = off.
+      - Firmware__DownloadKey=${HOME_FIRMWARE_KEY:-}
       - Trace__Level=1
       - Tracing__MinPersistLevel=Info
     volumes:
       - evocpp_traces:/app/traces
+      - ./firmware:/app/firmware:ro
     depends_on:
       db:
         condition: service_healthy
