@@ -1,7 +1,27 @@
 #include <WiFi.h>
 #include <time.h>
 #include <MicroOcpp.h>
+#include <PZEM004Tv30.h>   // Library Manager: «PZEM004Tv30» (Jakub Mandula)
+#include <Adafruit_NeoPixel.h>   // Library Manager: «Adafruit NeoPixel»
+#include <MicroOcpp/Core/Context.h>
+#include <MicroOcpp/Core/Connection.h>
+#include <MicroOcpp/Model/Model.h>
+#include <MicroOcpp/Model/Boot/BootService.h>
+#include <MicroOcpp/Model/ConnectorBase/Connector.h>
+#include <MicroOcpp/Model/FirmwareManagement/FirmwareService.h>
+#include <HTTPClient.h>
+#include <NetworkClientSecure.h>
+#include <esp_ota_ops.h>
 #include "secrets.h"
+
+// Версія прошивки: іде в BootNotification (firmwareVersion). Міняти при КОЖНІЙ збірці для оновлення через сервер —
+// за зміною версії MicroOcpp після перезапуску сам надсилає FirmwareStatusNotification «Installed».
+#define FW_VERSION     "1.1.0"
+
+// PZEM сидить на UART0 (GPIO16/17), а туди ж іде Serial, якщо лог не перенаправлено в USB
+#if !ARDUINO_USB_CDC_ON_BOOT
+#error "Arduino IDE: Tools -> USB CDC On Boot -> Enabled (UART0 на GPIO16/17 зайнятий лічильником PZEM)"
+#endif
 
 #define OCPP_BACKEND   "wss://home-ocpp.alternatiview.com.ua/ws"   // EVOCPP (Nabla Home); ID додасться сам
 #define CHARGE_BOX_ID  "30011"
@@ -28,7 +48,149 @@ struct StmStatus {
 
 static float smartLimit = -1;   // ліміт з OCPP-профілів, А (< 0 — профілю нема)
 
+// ---- Лічильник PZEM-004T v3 (роз'єм A3 на платі MCU) ----
+// UART0: GPIO17 ← TX PZEM, GPIO16 → RX PZEM, Modbus RTU 9600. TTL-бік живиться від 3,3 В.
+// Без 230 В на клемах L/N PZEM мовчить (його вимірювальна частина живиться від мережі).
+#define PZEM_RX_PIN    17
+#define PZEM_TX_PIN    16
+PZEM004Tv30 pzem(Serial0, PZEM_RX_PIN, PZEM_TX_PIN);
+
+struct MeterData {
+  float wh = 0;        // лічильник енергії, Wh (зберігається в самому PZEM, не скидається)
+  float w = 0, v = 0, a = 0, hz = 0, pf = 0;
+  bool ok = false;     // остання спроба читання вдалася
+  uint32_t fails = 0;  // невдалих читань поспіль
+} meter;
+
+static void govUpdate();   // захист від просідання — нижче, після stmFresh()
+
+// Раз на секунду. Без відповіді PZEM повертає NaN — тоді енергію тримаємо останню відому
+// (лічильник не може «відмотатися»), а потужність/струм вважаємо 0.
+static void meterLoop() {
+  static uint32_t last = 0;
+  if (millis() - last < 1000) return;
+  last = millis();
+  float e = pzem.energy();            // кВт·год; читає всі регістри одним запитом
+  if (isnan(e)) {
+    meter.ok = false;
+    meter.fails++;
+    meter.w = meter.a = 0;
+    return;
+  }
+  meter.ok = true;
+  meter.fails = 0;
+  meter.wh = e * 1000.f;
+  meter.w  = pzem.power();            // далі — з того ж запиту (бібліотека кешує 200 мс)
+  meter.v  = pzem.voltage();
+  meter.a  = pzem.current();
+  meter.hz = pzem.frequency();
+  meter.pf = pzem.pf();
+  govUpdate();
+}
+
 static bool stmFresh() { return stm.at != 0 && millis() - stm.at < 2000; }
+
+// ---- Захист від просідання напруги (за PZEM) ----
+// Tesla йде в помилку (червоний порт, скидається лише перепідключенням кабелю), коли напруга різко падає
+// під час заряду — навіть якщо винні сусіди. Тож не даємо до цього дійти:
+//   1. старт завжди з 6 А;
+//   2. кожні 15 с вище: 6 → 8 → 10 → 13 → 16 А (не вище ліміту з OCPP);
+//   3. напруга впала більш ніж на 8 В (від найвищої за останні 5 с) → назад на 6 А і знову п. 2;
+//   4. нижче 170 В (2 заміри поспіль) → пауза: 3 с на 6 А, щоб авто саме скинуло струм, потім 0.
+//      Вихід — коли ≥ 180 В тримається 30 с, далі з п. 1.
+// PZEM мовчить → не більше 6 А.
+#define V_PAUSE     170.f
+#define V_RESUME    180.f
+#define V_DROP      8.f
+#define STEP_MS     15000
+#define RESUME_MS   30000
+#define SOFTSTOP_MS 3000
+static const float STEPS[] = {6, 8, 10, 13, 16};
+static const int NSTEPS = sizeof(STEPS) / sizeof(STEPS[0]);
+
+struct Governor {
+  int step = 0;            // індекс у STEPS
+  bool paused = false;
+  uint32_t stepAt = 0;     // коли востаннє змінили крок
+  uint32_t pausedAt = 0;   // коли стали на паузу
+  uint32_t okSince = 0;    // з якого моменту під час паузи ≥ V_RESUME (0 — ще ні)
+  int low = 0;             // скільки замірів поспіль нижче V_PAUSE
+  float win[5] = {0};      // напруга за останні 5 с (кільце)
+  int wi = 0;
+} gov;
+
+static float offeredA = 0;   // що зараз пропонуємо авто (для MeterValues: Current.Offered)
+
+// Найбільший струм, який дозволяють OCPP і профіль з додатка (без захисту)
+static float capA() {
+  float a = (FREE_CHARGE || ocppPermitsCharge()) ? MAX_AMPS : 0.f;
+  if (smartLimit >= 0 && smartLimit < a) a = smartLimit;
+  return a;
+}
+
+// Раз на секунду, після вдалого читання PZEM
+static void govUpdate() {
+  const uint32_t now = millis();
+  const float v = meter.v;
+
+  float vmax = v;                                   // найвища за останні 5 с — від неї рахуємо падіння
+  for (float x : gov.win) if (x > vmax) vmax = x;
+  gov.win[gov.wi] = v;
+  gov.wi = (gov.wi + 1) % 5;
+
+  if (gov.paused) {
+    if (v >= V_RESUME) {
+      if (!gov.okSince) gov.okSince = now ? now : 1;
+      if (now - gov.okSince >= RESUME_MS) {
+        gov.paused = false;
+        gov.step = 0;
+        gov.stepAt = now;
+        Serial.printf("GOV: %.1f V ≥ %.0f В 30 с — продовжуємо з 6 А\n", v, V_RESUME);
+      }
+    } else gov.okSince = 0;
+    return;
+  }
+
+  gov.low = (v < V_PAUSE) ? gov.low + 1 : 0;
+  if (gov.low >= 2) {
+    gov.paused = true;
+    gov.pausedAt = now;
+    gov.okSince = 0;
+    gov.step = 0;
+    Serial.printf("GOV: %.1f V < %.0f В — пауза\n", v, V_PAUSE);
+    return;
+  }
+
+  if (vmax - v > V_DROP && gov.step > 0) {
+    Serial.printf("GOV: просідання %.1f → %.1f В — назад на 6 А\n", vmax, v);
+    gov.step = 0;
+    gov.stepAt = now;
+    return;
+  }
+
+  const bool charging = stmFresh() && stm.car == 'C' && capA() > 0;
+  if (!charging) {                                  // авто не заряджається — наступний старт знову з 6 А
+    gov.step = 0;
+    gov.stepAt = now;
+    return;
+  }
+  if (gov.step < NSTEPS - 1 && STEPS[gov.step] < capA() && now - gov.stepAt >= STEP_MS) {
+    gov.step++;
+    gov.stepAt = now;
+    Serial.printf("GOV: %.1f V — піднімаємо до %.0f А\n", v, STEPS[gov.step]);
+  }
+}
+
+// Скільки дозволяє захист
+static float govLimit() {
+  if (!meter.ok && meter.fails >= 5) {             // PZEM мовчить — напруги не знаємо
+    gov.paused = false;
+    gov.step = 0;
+    return STEPS[0];
+  }
+  if (gov.paused) return (millis() - gov.pausedAt < SOFTSTOP_MS) ? STEPS[0] : 0.f;
+  return STEPS[gov.step];
+}
 
 // "S c=B e=B p=1 ea=159 ..." → stm
 static void parseStatus(char *line) {
@@ -66,12 +228,14 @@ static void stmLoop() {
     }
   }
 
-  // 2. Ліміт для STM: без дозволу OCPP — 0; з профілем OCPP — не більше профілю
+  // 2. Ліміт для STM: без дозволу OCPP — 0; не більше профілю OCPP і захисту від просідання
   static uint32_t lastL = 0;
   if (millis() - lastL >= 500) {
     lastL = millis();
-    float a = (FREE_CHARGE || ocppPermitsCharge()) ? MAX_AMPS : 0.f;
-    if (smartLimit >= 0 && smartLimit < a) a = smartLimit;
+    float a = capA();
+    float g = govLimit();
+    if (g < a) a = g;
+    offeredA = a;
     Serial1.printf("L %d\n", (int)(a * 10 + 0.5f));
   }
 
@@ -82,14 +246,226 @@ static void stmLoop() {
     Serial.printf("STM %s  car=%c evse=%c pwm=%d  evseA=%.1f carA=%.1f lim=%.1f  CP %.2f/%.2f  EVSE %.2f/%.2f\n",
                   stmFresh() ? "ok" : "--", stm.car, stm.evse, stm.pwm, stm.evseA, stm.carA, stm.lim,
                   stm.vh, stm.vl, stm.eh, stm.el);
+    if (meter.ok)
+      Serial.printf("PZEM ok  %.1f V  %.2f A  %.0f W  pf %.2f  %.1f Hz  E %.3f kWh\n",
+                    meter.v, meter.a, meter.w, meter.pf, meter.hz, meter.wh / 1000.f);
+    else
+      Serial.printf("PZEM --  нема відповіді (%lu спроб): 230 В на L/N? RX/TX не переплутані?\n",
+                    (unsigned long)meter.fails);
+    Serial.printf("GOV %s  крок %.0f А  пропонуємо %.1f А\n",
+                  gov.paused ? "ПАУЗА" : "ok", STEPS[gov.step], offeredA);
   }
 }
+
+
+// ---- LED-стрічка індикації (WS2812B, 6 шт.) ----
+// LED_DATA: GPIO18 (пін 14 модуля) → 74HCT125 → DIN стрічки. Живлення 5 В слабке → яскравість ≤ LED_MAX.
+//   0 — мережа:   червоний — нема Wi-Fi; жовтий блимає — Wi-Fi є, OCPP-сервер ні; зелений — на зв'язку
+//   1 — модулі:   зелений — STM і PZEM відповідають; помаранчевий — PZEM мовчить; червоний блимає — STM мовчить
+//   2…5 — заряд: тьмяний білий — вільна; синій — авто підключене; жовтий — пауза (SuspendedEV/EVSE);
+//                зелені «біжать», кількість ∝ струму авто — заряджання; блакитний — завершення;
+//                червоні блимають — помилка (Faulted); фіолетовий — недоступна
+#define LED_PIN   18
+#define LED_N     6
+#define LED_MAX   40              // з 255: ~2–3 мА на канал, вся стрічка ≲ 50 мА
+Adafruit_NeoPixel strip(LED_N, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+static uint32_t rgb(uint8_t r, uint8_t g, uint8_t b) {   // кольори задаємо 0…255, масштаб до LED_MAX
+  return strip.Color(r * LED_MAX / 255, g * LED_MAX / 255, b * LED_MAX / 255);
+}
+
+static void ledLoop() {
+  static uint32_t last = 0;
+  if (millis() - last < 50) return;
+  last = millis();
+  const uint32_t t = millis();
+  const bool blinkFast = (t / 150) % 2, blinkSlow = (t / 500) % 2;
+  const uint32_t OFF = 0, RED = rgb(255, 0, 0), GREEN = rgb(0, 255, 0), YELLOW = rgb(255, 160, 0),
+                 ORANGE = rgb(255, 70, 0), BLUE = rgb(0, 60, 255), CYAN = rgb(0, 200, 200),
+                 WHITE = rgb(60, 60, 60), PURPLE = rgb(160, 0, 255);
+
+  // 0 — мережа
+  bool ocpp = getOcppContext() && getOcppContext()->getConnection().isConnected();
+  strip.setPixelColor(0, WiFi.status() != WL_CONNECTED ? RED : ocpp ? GREEN : (blinkSlow ? YELLOW : OFF));
+
+  // 1 — STM і PZEM
+  strip.setPixelColor(1, !stmFresh() ? (blinkFast ? RED : OFF) : !meter.ok ? ORANGE : GREEN);
+
+  // 2…5 — стан заряду (з MicroOcpp)
+  uint32_t c[4] = {OFF, OFF, OFF, OFF};
+  switch (getChargePointStatus()) {
+    case ChargePointStatus_Available:     for (auto &x : c) x = WHITE; break;
+    case ChargePointStatus_Preparing:     for (auto &x : c) x = BLUE; break;
+    case ChargePointStatus_SuspendedEV:
+    case ChargePointStatus_SuspendedEVSE: for (auto &x : c) x = YELLOW; break;
+    case ChargePointStatus_Finishing:     for (auto &x : c) x = CYAN; break;
+    case ChargePointStatus_Unavailable:   for (auto &x : c) x = PURPLE; break;
+    case ChargePointStatus_Faulted:       for (auto &x : c) x = blinkFast ? RED : OFF; break;
+    case ChargePointStatus_Charging: {
+      int n = (int)(stm.carA / MAX_AMPS * 4 + 0.99f);           // 6 А → 2 світлодіоди, 16 А → 4
+      n = n < 1 ? 1 : n > 4 ? 4 : n;
+      int run = (t / 250) % n;                                   // «біжить» один яскравіший
+      for (int i = 0; i < n; i++) c[i] = (i == run) ? GREEN : rgb(0, 90, 0);
+      break;
+    }
+    default: break;
+  }
+  for (int i = 0; i < 4; i++) strip.setPixelColor(2 + i, c[i]);
+  strip.show();
+}
+// ---- Оновлення прошивки через сервер (OCPP UpdateFirmware) ----
+// Сервер шле UpdateFirmware з https-адресою файлу .bin. MicroOcpp чекає retrieveDate і кінця заряду, далі:
+//   1. onDownload: окрема задача качає файл по HTTPS (сертифікат сервера перевіряється вбудованим набором
+//      кореневих CA) і пише його в другий слот (app0/app1). esp_ota_end перевіряє цілісність образу (SHA-256).
+//   2. onInstall: робимо цей слот завантажувальним і через 5 с перезапускаємось.
+//   3. Нова версія стартує «на випробуванні»: якщо за 10 хв не підключилась до OCPP-сервера й не побачила STM
+//      (або перезапустилась раніше) — завантажувач ESP повертає попередню версію.
+#define OTA_CONFIRM_MS (10UL * 60 * 1000)
+
+enum : int { OTA_IDLE, OTA_DOWNLOADING, OTA_DOWNLOADED, OTA_FAILED };
+static volatile int otaDl = OTA_IDLE;
+static volatile bool otaInstallFailed = false;
+static const esp_partition_t *otaPart = nullptr;
+static char otaUrl[300];
+static uint32_t otaRebootAt = 0;      // коли перезапуститись після встановлення (0 — не треба)
+static uint32_t otaFailedAt = 0;      // коли оновлення востаннє не вдалося (щоб повернути станцію в роботу)
+
+static void otaTask(void *) {
+  int result = OTA_FAILED;
+  NetworkClientSecure *tls = new NetworkClientSecure;
+  tls->useBuiltinCACertBundle();
+  HTTPClient http;
+  http.setTimeout(20000);
+  if (http.begin(*tls, otaUrl)) {
+    int code = http.GET();
+    int len = http.getSize();
+    otaPart = esp_ota_get_next_update_partition(nullptr);
+    Serial.printf("OTA: HTTP %d, %d байт, слот %s\n", code, len, otaPart ? otaPart->label : "-");
+    esp_ota_handle_t h;
+    if (code == 200 && len > 0 && otaPart && (uint32_t)len <= otaPart->size &&
+        esp_ota_begin(otaPart, len, &h) == ESP_OK) {
+      NetworkClient *s = http.getStreamPtr();
+      static uint8_t buf[2048];
+      int left = len;
+      bool ok = true;
+      uint32_t lastData = millis();
+      while (left > 0 && ok) {
+        int n = s->available();
+        if (n > 0) {
+          int r = s->readBytes(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf));
+          if (r > 0 && esp_ota_write(h, buf, r) == ESP_OK) { left -= r; lastData = millis(); }
+          else ok = false;
+        } else if (!http.connected() || millis() - lastData > 30000) {
+          ok = false;
+        } else {
+          delay(5);
+        }
+      }
+      if (ok && esp_ota_end(h) == ESP_OK) result = OTA_DOWNLOADED;   // esp_ota_end перевіряє образ
+      else if (!ok) esp_ota_abort(h);
+      Serial.printf("OTA: %s\n", result == OTA_DOWNLOADED ? "завантажено й перевірено" : "помилка завантаження/перевірки");
+    }
+    http.end();
+  } else {
+    Serial.println("OTA: неправильна адреса");
+  }
+  delete tls;
+  otaDl = result;
+  if (result == OTA_FAILED) otaFailedAt = millis();
+  vTaskDelete(nullptr);
+}
+
+static void otaSetup() {
+  auto fw = getFirmwareService();
+  fw->setBuildNumber(FW_VERSION);
+  fw->setOnDownload([](const char *location) {
+    if (otaDl == OTA_DOWNLOADING) return false;                       // попереднє ще качається
+    if (strncmp(location, "https://", 8) != 0 || strlen(location) >= sizeof(otaUrl)) {
+      Serial.println("OTA: лише https:// і не довше 300 символів");
+      otaDl = OTA_FAILED;
+      otaFailedAt = millis();
+      return false;
+    }
+    strcpy(otaUrl, location);
+    otaDl = OTA_DOWNLOADING;
+    otaInstallFailed = false;
+    otaFailedAt = 0;
+    Serial.println("OTA: завантаження почалося");
+    if (xTaskCreate(otaTask, "ota", 12288, nullptr, 1, nullptr) != pdPASS) {
+      otaDl = OTA_FAILED;
+      otaFailedAt = millis();
+      return false;
+    }
+    return true;
+  });
+  fw->setDownloadStatusInput([]() {
+    return otaDl == OTA_DOWNLOADED ? MicroOcpp::DownloadStatus::Downloaded
+         : otaDl == OTA_FAILED     ? MicroOcpp::DownloadStatus::DownloadFailed
+         :                           MicroOcpp::DownloadStatus::NotDownloaded;
+  });
+  fw->setOnInstall([](const char *) {                                 // MicroOcpp кличе лише без активного заряду
+    if (otaDl != OTA_DOWNLOADED || !otaPart || esp_ota_set_boot_partition(otaPart) != ESP_OK) {
+      Serial.println("OTA: встановити не вдалося");
+      otaInstallFailed = true;
+      otaFailedAt = millis();
+      return false;
+    }
+    Serial.printf("OTA: наступний старт — зі слота %s, перезапуск за 5 с\n", otaPart->label);
+    otaRebootAt = millis() + 5000;                                    // встигнути надіслати «Installing»
+    return true;
+  });
+  fw->setInstallationStatusInput([]() {
+    return otaInstallFailed ? MicroOcpp::InstallationStatus::InstallationFailed
+                            : MicroOcpp::InstallationStatus::NotInstalled;   // «Installed» — після перезапуску
+  });
+}
+
+// Нова версія ще «на випробуванні»?
+static bool otaPendingVerify() {
+  esp_ota_img_states_t st;
+  return esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+// Викликати часто (і з циклів очікування Wi-Fi / часу в setup)
+static void otaGuard() {
+  static bool checked = false, pending = false;
+  if (!checked) { pending = otaPendingVerify(); checked = true; }
+  if (!pending) return;
+  bool ocpp = getOcppContext() && getOcppContext()->getConnection().isConnected();
+  if (ocpp && stmFresh()) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    pending = false;
+    Serial.println("OTA: нова версія " FW_VERSION " підтверджена (OCPP і STM на зв'язку)");
+  } else if (millis() > OTA_CONFIRM_MS) {
+    Serial.println("OTA: нова версія за 10 хв не вийшла на зв'язок — повертаємо попередню");
+    delay(100);
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+}
+
+static void otaLoop() {
+  otaGuard();
+  if (otaRebootAt && (int32_t)(millis() - otaRebootAt) >= 0) ESP.restart();
+  // MicroOcpp на час оновлення робить станцію «недоступною» і після невдачі назад не повертає —
+  // якщо 3 хв не було нової спроби, повертаємо самі
+  if (otaFailedAt && millis() - otaFailedAt > 3UL * 60 * 1000 && otaDl != OTA_DOWNLOADING) {
+    otaFailedAt = 0;
+    if (getOcppContext()) {
+      auto c0 = getOcppContext()->getModel().getConnector(0);
+      if (c0) c0->setAvailabilityVolatile(true);
+    }
+    Serial.println("OTA: оновлення не вдалося — станція знову доступна");
+  }
+}
+
+// Ядро Arduino: не підтверджувати нову версію одразу при старті — це робить otaGuard()
+extern "C" bool verifyRollbackLater() { return true; }
 
 static void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.print("Wi-Fi");
-  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
+  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); otaGuard(); }
   Serial.printf("\nIP: %s, RSSI: %d dBm\n",
                 WiFi.localIP().toString().c_str(), WiFi.RSSI());
 }
@@ -97,7 +473,7 @@ static void connectWiFi() {
 static void syncTime() {
   configTzTime("EET-2EEST,M3.5.0/3,M10.5.0/4", "pool.ntp.org", "time.google.com");
   struct tm tm;
-  while (!getLocalTime(&tm, 5000)) Serial.println("SNTP retry...");
+  while (!getLocalTime(&tm, 5000)) { Serial.println("SNTP retry..."); otaGuard(); }
   Serial.printf("Time: %04d-%02d-%02d %02d:%02d:%02d\n", tm.tm_year + 1900,
                 tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
@@ -105,13 +481,22 @@ static void syncTime() {
 void setup() {
   Serial.begin(115200);
   Serial1.begin(115200, SERIAL_8N1, STM_RX_PIN, STM_TX_PIN);
+  strip.begin();
+  strip.fill(rgb(255, 0, 0));   // до Wi-Fi — усе червоне: прошивка стартувала, мережі ще нема
+  strip.show();
   delay(2000);
+  Serial.printf("Firmware " FW_VERSION ", слот %s%s\n", esp_ota_get_running_partition()->label,
+                otaPendingVerify() ? " (нова, на випробуванні)" : "");
   connectWiFi();
   syncTime();
 
   mocpp_initialize(OCPP_BACKEND, CHARGE_BOX_ID,
                    "DIY-Proxy",      // chargePointModel
                    "Home");          // chargePointVendor
+  // BootNotification з версією прошивки (зручний mocpp_initialize для Arduino її не приймає)
+  getOcppContext()->getModel().getBootService()->setChargePointCredentials(
+      ChargerCredentials("DIY-Proxy", "Home", FW_VERSION));
+  otaSetup();
 
   // Що бачить OCPP — зі стану STM
   setConnectorPluggedInput([]() { return stmFresh() && (stm.car == 'B' || stm.car == 'C' || stm.car == 'D'); });
@@ -124,9 +509,13 @@ void setup() {
   });
   setSmartChargingCurrentOutput([](float a) { smartLimit = a; });   // ліміт з OCPP-профілів, А
 
-  // Лічильника поки нема (PZEM підключимо згодом)
-  setEnergyMeterInput([]() { return 0.f; });    // Wh
-  setPowerMeterInput([]()  { return 0.f; });    // W
+  // Лічильник PZEM: енергія й потужність — у MeterValues / Start / StopTransaction
+  setEnergyMeterInput([]() { return (int)meter.wh; });   // Wh
+  setPowerMeterInput([]()  { return meter.w; });          // W
+  // Додатково (надсилаються, якщо сервер увімкне їх у MeterValuesSampledData)
+  addMeterValueInput([]() { return meter.a; }, "Current.Import", "A");
+  addMeterValueInput([]() { return meter.v; }, "Voltage", "V");
+  addMeterValueInput([]() { return offeredA; }, "Current.Offered", "A");   // з урахуванням захисту від просідання
 
   Serial.println("OCPP started");
 }
@@ -134,6 +523,9 @@ void setup() {
 void loop() {
   mocpp_loop();
   stmLoop();
+  meterLoop();
+  ledLoop();
+  otaLoop();
 
   static uint32_t last = 0;
   if (millis() - last > 1000) {           // блимання синім = прошивка жива
