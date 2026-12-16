@@ -701,7 +701,7 @@ namespace OCPPServer.OCPP1._6_Models
             var json  = message.ToString(Formatting.None);
             var bytes = Encoding.UTF8.GetBytes(json);
 
-            _tracer.Verbose("OCPP", $"[→ OUT] {json}");
+            _tracer.Verbose("OCPP", $"[→ OUT] {FirmwareFiles.MaskKeys(json)}");
 
             await socket.SendAsync(
                 bytes,
@@ -778,6 +778,12 @@ namespace OCPPServer.OCPP1._6_Models
             string status;
             if (dtMessageId == "VehicleID")
                 status = "Accepted";
+            else if (vendorId == "Nabla" && dtMessageId == "StmFirmware")
+            {
+                // DIY station: firmware version of its STM32 CP board (ESP reports it after boot / after flashing the STM)
+                _tracer.Info("Firmware", $"{stationId}: STM firmware {payload["data"]?.ToString()}", chargePointId: stationId);
+                status = "Accepted";
+            }
             else if (vendorId.Replace(" ", "").Contains("wallbox", StringComparison.OrdinalIgnoreCase))
                 status = "UnknownMessageId";   // Supernova sends vendorId "Wall Box Chargers"
             else

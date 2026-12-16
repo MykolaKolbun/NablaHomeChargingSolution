@@ -18,6 +18,12 @@ public static partial class FirmwareFiles
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.bin$")]
     private static partial Regex FileNameRegex();
 
+    [GeneratedRegex(@"/fw/[^/""\s]+/")]
+    private static partial Regex KeyInUrlRegex();
+
+    /// <summary>Hides the download key in firmware URLs (/fw/{key}/...) before a command is logged.</summary>
+    public static string MaskKeys(string text) => KeyInUrlRegex().Replace(text, "/fw/***/");
+
     /// <summary>Plain file name ending in .bin: no directories, no "..", no hidden files.</summary>
     public static bool IsValidFileName(string? name) =>
         !string.IsNullOrEmpty(name) && FileNameRegex().IsMatch(name) && !name.Contains("..");

@@ -71,3 +71,15 @@ public class UpdateFirmwareDevCallTests
     public void Validates_location_and_date(string payload, bool ok) =>
         Assert.Equal(ok, DevCalls.Validate("UpdateFirmware", JObject.Parse(payload)) is null);
 }
+
+public class FirmwareKeyMaskTests
+{
+    [Fact]
+    public void Masks_key_in_command_json() =>
+        Assert.Equal("{\"location\":\"https://h/fw/***/a.bin\",\"x\":1}",
+                     FirmwareFiles.MaskKeys("{\"location\":\"https://h/fw/39edb4f6aa/a.bin\",\"x\":1}"));
+
+    [Fact]
+    public void Leaves_other_text_alone() =>
+        Assert.Equal("no firmware here /ws/30011", FirmwareFiles.MaskKeys("no firmware here /ws/30011"));
+}
