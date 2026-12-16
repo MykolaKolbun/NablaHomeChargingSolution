@@ -16,6 +16,7 @@
 #define ESP_TIMEOUT_MS  3000     // без ліміту від ESP довше — заряджати не можна
 #define ESP_REQUIRED    1        // 0: стенд без ESP — ліміт не обнуляється, його можна задати з відладчика
 #define STATUS_MS       250      // як часто надсилати стан
+#define STM_FW_VERSION  "1.1"    // версія цієї прошивки: іде в рядку стану (v=), ESP передає її на сервер
 
 // Змінні з main.c
 extern volatile char cp_state;
@@ -130,7 +131,7 @@ void esp_link_poll(void)
   if (now - last_status_ms >= STATUS_MS) {
     last_status_ms = now;
     char s[128];
-    snprintf(s, sizeof s, "S c=%c e=%c p=%d ea=%d ca=%d lim=%d vh=%d vl=%d eh=%d el=%d r=%c\n",
+    snprintf(s, sizeof s, "S c=%c e=%c p=%d ea=%d ca=%d lim=%d vh=%d vl=%d eh=%d el=%d r=%c v=" STM_FW_VERSION "\n",
              cp_state, evse_sim, evse_pwm, fx(evse_amps, 10), fx(car_amps, 10), fx(car_limit_a, 10),
              fx(cp_high, 100), fx(cp_low, 100), fx(evse_high, 100), fx(evse_low, 100), reset_cause);
     send_line(s);

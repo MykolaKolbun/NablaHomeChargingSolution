@@ -16,7 +16,7 @@
 
 // Версія прошивки: іде в BootNotification (firmwareVersion). Міняти при КОЖНІЙ збірці для оновлення через сервер —
 // за зміною версії MicroOcpp після перезапуску сам надсилає FirmwareStatusNotification «Installed».
-#define FW_VERSION     "1.1.0"
+#define FW_VERSION     "1.2.0"
 
 // PZEM сидить на UART0 (GPIO16/17), а туди ж іде Serial, якщо лог не перенаправлено в USB
 #if !ARDUINO_USB_CDC_ON_BOOT
@@ -32,6 +32,8 @@
 //   ESP → STM кожні 500 мс:  "L 160"  — ліміт струму для авто, А×10 (0 — заряджати не можна)
 #define STM_RX_PIN     4
 #define STM_TX_PIN     5
+#define STM_BOOT0_PIN  2   // J1 «BOOT0 (дріт)»: 1 = STM стартує у вбудованому завантажувачі (для прошивки STM через ESP)
+#define STM_NRST_PIN   3   // NRST STM, лише open-drain (на Blue Pill свій підтяг 10 кОм і кнопка)
 #define MAX_AMPS       16.0f   // більше не даємо ніколи (зарядка 16 А, ліміт будинку)
 #define FREE_CHARGE    0       // 1 — стенд: заряджати без OCPP-авторизації; 0 — лише коли OCPP дозволяє (є транзакція)
 
@@ -44,7 +46,9 @@ struct StmStatus {
   float lim = 0;       // ліміт, який STM отримала від нас, А
   float vh = 0, vl = 0, eh = 0, el = 0;   // рівні CP: авто верх/низ, зарядка верх/низ, В
   uint32_t at = 0;     // коли прийшов останній рядок, millis()
+  char ver[12] = "";   // версія прошивки STM (v=), "" — стара прошивка без версії
 } stm;
+static volatile bool stmFlashing = false;   // Serial1 зайнятий прошивальником STM — stmLoop не чіпає порт
 
 static float smartLimit = -1;   // ліміт з OCPP-профілів, А (< 0 — профілю нема)
 
@@ -98,6 +102,9 @@ static bool stmFresh() { return stm.at != 0 && millis() - stm.at < 2000; }
 //   3. напруга впала більш ніж на 8 В (від найвищої за останні 5 с) → назад на 6 А і знову п. 2;
 //   4. нижче 170 В (2 заміри поспіль) → пауза: 3 с на 6 А, щоб авто саме скинуло струм, потім 0.
 //      Вихід — коли ≥ 180 В тримається 30 с, далі з п. 1.
+//   5. перші 10 хв після ввімкнення (повернулось світло — мережа найгірша) — лише 6 А, без підйому;
+//   6. після просідання (п. 3) або паузи (п. 4) — 5 хв на 6 А, лише потім знову п. 2.
+//   (2026-12-15: червоний порт через 4 хв після появи світла — підйом/скидання кожні 15 с на просілій мережі)
 // PZEM мовчить → не більше 6 А.
 #define V_PAUSE     170.f
 #define V_RESUME    180.f
@@ -105,6 +112,8 @@ static bool stmFresh() { return stm.at != 0 && millis() - stm.at < 2000; }
 #define STEP_MS     15000
 #define RESUME_MS   30000
 #define SOFTSTOP_MS 3000
+#define BOOT_HOLD_MS (10UL * 60 * 1000)   // п. 5
+#define DROP_HOLD_MS (5UL * 60 * 1000)    // п. 6
 static const float STEPS[] = {6, 8, 10, 13, 16};
 static const int NSTEPS = sizeof(STEPS) / sizeof(STEPS[0]);
 
@@ -115,6 +124,7 @@ struct Governor {
   uint32_t pausedAt = 0;   // коли стали на паузу
   uint32_t okSince = 0;    // з якого моменту під час паузи ≥ V_RESUME (0 — ще ні)
   int low = 0;             // скільки замірів поспіль нижче V_PAUSE
+  uint32_t holdAt = 0;     // коли було просідання/пауза (0 — не було): до DROP_HOLD_MS після нього не піднімаємо
   float win[5] = {0};      // напруга за останні 5 с (кільце)
   int wi = 0;
 } gov;
@@ -145,7 +155,8 @@ static void govUpdate() {
         gov.paused = false;
         gov.step = 0;
         gov.stepAt = now;
-        Serial.printf("GOV: %.1f V ≥ %.0f В 30 с — продовжуємо з 6 А\n", v, V_RESUME);
+        gov.holdAt = now ? now : 1;
+        Serial.printf("GOV: %.1f V ≥ %.0f В 30 с — продовжуємо: 5 хв на 6 А\n", v, V_RESUME);
       }
     } else gov.okSince = 0;
     return;
@@ -162,9 +173,10 @@ static void govUpdate() {
   }
 
   if (vmax - v > V_DROP && gov.step > 0) {
-    Serial.printf("GOV: просідання %.1f → %.1f В — назад на 6 А\n", vmax, v);
+    Serial.printf("GOV: просідання %.1f → %.1f В — 5 хв на 6 А\n", vmax, v);
     gov.step = 0;
     gov.stepAt = now;
+    gov.holdAt = now ? now : 1;
     return;
   }
 
@@ -173,6 +185,12 @@ static void govUpdate() {
     gov.step = 0;
     gov.stepAt = now;
     return;
+  }
+  if (now < BOOT_HOLD_MS) return;                    // п. 5: щойно ввімкнулись
+  if (gov.holdAt) {                                 // п. 6: недавно просідало
+    if (now - gov.holdAt < DROP_HOLD_MS) return;
+    gov.holdAt = 0;
+    gov.stepAt = now;
   }
   if (gov.step < NSTEPS - 1 && STEPS[gov.step] < capA() && now - gov.stepAt >= STEP_MS) {
     gov.step++;
@@ -209,11 +227,13 @@ static void parseStatus(char *line) {
     else if (!strcmp(k, "vl"))  stm.vl = atoi(v) / 100.f;
     else if (!strcmp(k, "eh"))  stm.eh = atoi(v) / 100.f;
     else if (!strcmp(k, "el"))  stm.el = atoi(v) / 100.f;
+    else if (!strcmp(k, "v"))   { strncpy(stm.ver, v, sizeof(stm.ver) - 1); stm.ver[sizeof(stm.ver) - 1] = 0; }
   }
   stm.at = millis();
 }
 
 static void stmLoop() {
+  if (stmFlashing) return;               // порт у прошивальника STM
   // 1. Рядки від STM
   static char buf[160];
   static size_t n = 0;
@@ -330,6 +350,45 @@ static char otaUrl[300];
 static uint32_t otaRebootAt = 0;      // коли перезапуститись після встановлення (0 — не треба)
 static uint32_t otaFailedAt = 0;      // коли оновлення востаннє не вдалося (щоб повернути станцію в роботу)
 
+// Прошивка для STM: файл з назвою nabla-cp*.bin — качаємо в пам'ять ESP, а не в слот ESP (див. «Прошивка STM» нижче)
+#define STM_FLASH_MAX (64UL * 1024)   // STM32F103C8: 64 КБ флешу
+static bool otaIsStm = false;
+static uint8_t *stmImg = nullptr;
+static size_t stmImgLen = 0;
+static volatile bool stmInstalled = false;
+static uint32_t stmDoneAt = 0;        // коли STM прошито (щоб повернути станцію в роботу)
+static void stmFlashTask(void *);
+
+// Чи схоже на образ STM32F1: перше слово — вершина стеку в RAM, друге — адреса старту у флеші (непарна, Thumb)
+static bool stmImageOk(const uint8_t *p, size_t len) {
+  if (len < 8 || len > STM_FLASH_MAX) return false;
+  uint32_t sp = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+  uint32_t pc = p[4] | p[5] << 8 | p[6] << 16 | (uint32_t)p[7] << 24;
+  return (sp & 0xFFF00000) == 0x20000000 && (pc & 0xFF000000) == 0x08000000 && (pc & 1) && pc < 0x08000000 + len;
+}
+
+// Прочитати len байт відповіді, віддаючи шматки в sink
+static bool httpRead(HTTPClient &http, int len, std::function<bool(const uint8_t *, int)> sink) {
+  NetworkClient *s = http.getStreamPtr();
+  static uint8_t buf[2048];
+  int left = len;
+  uint32_t lastData = millis();
+  while (left > 0) {
+    int n = s->available();
+    if (n > 0) {
+      int r = s->readBytes(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf));
+      if (r <= 0 || r > left || !sink(buf, r)) return false;
+      left -= r;
+      lastData = millis();
+    } else if (!http.connected() || millis() - lastData > 30000) {
+      return false;
+    } else {
+      delay(5);
+    }
+  }
+  return true;
+}
+
 static void otaTask(void *) {
   int result = OTA_FAILED;
   NetworkClientSecure *tls = new NetworkClientSecure;
@@ -339,31 +398,31 @@ static void otaTask(void *) {
   if (http.begin(*tls, otaUrl)) {
     int code = http.GET();
     int len = http.getSize();
-    otaPart = esp_ota_get_next_update_partition(nullptr);
-    Serial.printf("OTA: HTTP %d, %d байт, слот %s\n", code, len, otaPart ? otaPart->label : "-");
-    esp_ota_handle_t h;
-    if (code == 200 && len > 0 && otaPart && (uint32_t)len <= otaPart->size &&
-        esp_ota_begin(otaPart, len, &h) == ESP_OK) {
-      NetworkClient *s = http.getStreamPtr();
-      static uint8_t buf[2048];
-      int left = len;
-      bool ok = true;
-      uint32_t lastData = millis();
-      while (left > 0 && ok) {
-        int n = s->available();
-        if (n > 0) {
-          int r = s->readBytes(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf));
-          if (r > 0 && esp_ota_write(h, buf, r) == ESP_OK) { left -= r; lastData = millis(); }
-          else ok = false;
-        } else if (!http.connected() || millis() - lastData > 30000) {
-          ok = false;
-        } else {
-          delay(5);
-        }
+    if (otaIsStm) {
+      Serial.printf("OTA STM: HTTP %d, %d байт\n", code, len);
+      free(stmImg);
+      stmImg = nullptr;
+      stmImgLen = 0;
+      if (code == 200 && len >= 8 && (uint32_t)len <= STM_FLASH_MAX && (stmImg = (uint8_t *)malloc(len))) {
+        bool ok = httpRead(http, len, [](const uint8_t *b, int r) {
+          memcpy(stmImg + stmImgLen, b, r);
+          stmImgLen += r;
+          return true;
+        });
+        if (ok && stmImageOk(stmImg, stmImgLen)) result = OTA_DOWNLOADED;
       }
-      if (ok && esp_ota_end(h) == ESP_OK) result = OTA_DOWNLOADED;   // esp_ota_end перевіряє образ
-      else if (!ok) esp_ota_abort(h);
-      Serial.printf("OTA: %s\n", result == OTA_DOWNLOADED ? "завантажено й перевірено" : "помилка завантаження/перевірки");
+      Serial.printf("OTA STM: %s\n", result == OTA_DOWNLOADED ? "завантажено, образ схожий на STM32" : "помилка завантаження або це не прошивка STM");
+    } else {
+      otaPart = esp_ota_get_next_update_partition(nullptr);
+      Serial.printf("OTA: HTTP %d, %d байт, слот %s\n", code, len, otaPart ? otaPart->label : "-");
+      esp_ota_handle_t h;
+      if (code == 200 && len > 0 && otaPart && (uint32_t)len <= otaPart->size &&
+          esp_ota_begin(otaPart, len, &h) == ESP_OK) {
+        bool ok = httpRead(http, len, [h](const uint8_t *b, int r) { return esp_ota_write(h, b, r) == ESP_OK; });
+        if (ok && esp_ota_end(h) == ESP_OK) result = OTA_DOWNLOADED;   // esp_ota_end перевіряє образ
+        else if (!ok) esp_ota_abort(h);
+        Serial.printf("OTA: %s\n", result == OTA_DOWNLOADED ? "завантажено й перевірено" : "помилка завантаження/перевірки");
+      }
     }
     http.end();
   } else {
@@ -387,10 +446,13 @@ static void otaSetup() {
       return false;
     }
     strcpy(otaUrl, location);
+    const char *name = strrchr(otaUrl, '/');
+    otaIsStm = name && strncmp(name + 1, "nabla-cp", 8) == 0;      // файл для STM, а не для ESP
     otaDl = OTA_DOWNLOADING;
     otaInstallFailed = false;
+    stmInstalled = false;
     otaFailedAt = 0;
-    Serial.println("OTA: завантаження почалося");
+    Serial.printf("OTA: завантаження почалося (%s)\n", otaIsStm ? "прошивка STM" : "прошивка ESP");
     if (xTaskCreate(otaTask, "ota", 12288, nullptr, 1, nullptr) != pdPASS) {
       otaDl = OTA_FAILED;
       otaFailedAt = millis();
@@ -404,6 +466,16 @@ static void otaSetup() {
          :                           MicroOcpp::DownloadStatus::NotDownloaded;
   });
   fw->setOnInstall([](const char *) {                                 // MicroOcpp кличе лише без активного заряду
+    if (otaIsStm) {
+      if (otaDl != OTA_DOWNLOADED || !stmImg || stmFlashing ||
+          xTaskCreate(stmFlashTask, "stmflash", 6144, nullptr, 1, nullptr) != pdPASS) {
+        Serial.println("OTA STM: прошити не вдалося запустити");
+        otaInstallFailed = true;
+        otaFailedAt = millis();
+        return false;
+      }
+      return true;
+    }
     if (otaDl != OTA_DOWNLOADED || !otaPart || esp_ota_set_boot_partition(otaPart) != ESP_OK) {
       Serial.println("OTA: встановити не вдалося");
       otaInstallFailed = true;
@@ -416,8 +488,131 @@ static void otaSetup() {
   });
   fw->setInstallationStatusInput([]() {
     return otaInstallFailed ? MicroOcpp::InstallationStatus::InstallationFailed
-                            : MicroOcpp::InstallationStatus::NotInstalled;   // «Installed» — після перезапуску
+         : stmInstalled     ? MicroOcpp::InstallationStatus::Installed        // STM прошито (ESP не перезапускається)
+         :                    MicroOcpp::InstallationStatus::NotInstalled;    // ESP: «Installed» — після перезапуску
   });
+}
+
+// ---- Прошивка STM через ESP (вбудований завантажувач STM32, ST AN3155) ----
+// BOOT0 = 1 і короткий NRST → STM стартує у завантажувачі з ROM на USART1 (PA9/PA10 — наш звичайний зв'язок),
+// 8E1. Стираємо флеш, пишемо по 256 байт, читаємо назад і звіряємо, далі BOOT0 = 0 і NRST → нова прошивка.
+// Завантажувач у ROM зіпсувати не можна: якщо щось пішло не так, повторюємо (3 спроби). Поки STM у завантажувачі,
+// вона не керує ні CP, ні реле — тому лише без заряду (MicroOcpp кличе onInstall лише без транзакції).
+#define BL_ACK  0x79
+#define BL_NACK 0x1F
+
+static int blRead(uint32_t ms) {
+  uint32_t t = millis();
+  while (millis() - t < ms) {
+    if (Serial1.available()) return Serial1.read();
+    delay(1);
+  }
+  return -1;
+}
+static bool blAck(uint32_t ms = 1000) { return blRead(ms) == BL_ACK; }
+static bool blCmd(uint8_t c) { uint8_t b[2] = {c, (uint8_t)~c}; Serial1.write(b, 2); return blAck(); }
+static bool blAddr(uint32_t a) {
+  uint8_t b[5] = {(uint8_t)(a >> 24), (uint8_t)(a >> 16), (uint8_t)(a >> 8), (uint8_t)a, 0};
+  b[4] = b[0] ^ b[1] ^ b[2] ^ b[3];
+  Serial1.write(b, 5);
+  return blAck();
+}
+
+// Перезапустити STM: boot = true — у завантажувач, false — у її прошивку
+static void stmReset(bool boot) {
+  digitalWrite(STM_BOOT0_PIN, boot ? HIGH : LOW);
+  delay(5);
+  pinMode(STM_NRST_PIN, OUTPUT);           // open-drain: лише тягнемо до 0 і відпускаємо
+  digitalWrite(STM_NRST_PIN, LOW);
+  delay(20);
+  pinMode(STM_NRST_PIN, INPUT);
+  delay(boot ? 100 : 20);
+}
+
+static bool stmFlashOnce(const uint8_t *img, size_t len) {
+  stmReset(true);
+  while (Serial1.available()) Serial1.read();
+  Serial1.write((uint8_t)0x7F);                                 // завантажувач підлаштовує швидкість і відповідає ACK
+  if (blRead(500) != BL_ACK) { Serial.println("STM BL: немає відповіді (дріт BOOT0? NRST?)"); return false; }
+
+  // Які команди є: стирання 0x43 (старе) чи 0x44 (розширене)
+  uint8_t erase = 0x43;
+  if (!blCmd(0x00)) return false;
+  int n = blRead(200);
+  if (n < 0) return false;
+  for (int i = 0; i <= n; i++) { int c = blRead(200); if (c == 0x44) erase = 0x44; }
+  if (!blAck()) return false;
+
+  if (!blCmd(erase)) { Serial.println("STM BL: стирання відхилено (захист від читання?)"); return false; }
+  if (erase == 0x44) { uint8_t b[3] = {0xFF, 0xFF, 0x00}; Serial1.write(b, 3); }
+  else               { uint8_t b[2] = {0xFF, 0x00};       Serial1.write(b, 2); }
+  if (!blAck(30000)) { Serial.println("STM BL: стирання не вдалося"); return false; }
+
+  static uint8_t blk[256], rd[256];
+  for (size_t off = 0; off < len; off += 256) {
+    size_t cnt = len - off < 256 ? len - off : 256;
+    size_t padded = (cnt + 3) & ~3u;                          // кратно 4, решта — 0xFF (як стертий флеш)
+    memset(blk, 0xFF, sizeof blk);
+    memcpy(blk, img + off, cnt);
+    uint8_t cs = (uint8_t)(padded - 1);
+    for (size_t i = 0; i < padded; i++) cs ^= blk[i];
+    if (!blCmd(0x31) || !blAddr(0x08000000 + off)) { Serial.printf("STM BL: запис 0x%05X відхилено\n", (unsigned)off); return false; }
+    Serial1.write((uint8_t)(padded - 1));
+    Serial1.write(blk, padded);
+    Serial1.write(cs);
+    if (!blAck(2000)) { Serial.printf("STM BL: запис 0x%05X не вдався\n", (unsigned)off); return false; }
+  }
+  for (size_t off = 0; off < len; off += 256) {                // перевірка: читаємо назад
+    size_t cnt = len - off < 256 ? len - off : 256;
+    if (!blCmd(0x11) || !blAddr(0x08000000 + off)) return false;
+    uint8_t b[2] = {(uint8_t)(cnt - 1), (uint8_t)~(cnt - 1)};
+    Serial1.write(b, 2);
+    if (!blAck()) return false;
+    for (size_t i = 0; i < cnt; i++) { int c = blRead(200); if (c < 0) return false; rd[i] = (uint8_t)c; }
+    if (memcmp(rd, img + off, cnt) != 0) { Serial.printf("STM BL: не збігається на 0x%05X\n", (unsigned)off); return false; }
+  }
+  return true;
+}
+
+static void stmFlashTask(void *) {
+  stmFlashing = true;
+  delay(50);                                                    // stmLoop перестав читати порт
+  Serial.printf("OTA STM: прошиваємо %u байт\n", (unsigned)stmImgLen);
+  Serial1.end();
+  Serial1.begin(115200, SERIAL_8E1, STM_RX_PIN, STM_TX_PIN);
+  bool ok = false;
+  for (int attempt = 1; attempt <= 3 && !ok; attempt++) {
+    ok = stmFlashOnce(stmImg, stmImgLen);
+    Serial.printf("OTA STM: спроба %d — %s\n", attempt, ok ? "прошито й перевірено" : "невдало");
+  }
+  Serial1.end();
+  Serial1.begin(115200, SERIAL_8N1, STM_RX_PIN, STM_TX_PIN);
+  stmReset(false);                                              // стартує нова прошивка STM
+  stm.ver[0] = 0;                                               // версію STM повідомить сама
+  free(stmImg);
+  stmImg = nullptr;
+  stmFlashing = false;
+  if (ok) { stmInstalled = true; stmDoneAt = millis(); }
+  else    { otaInstallFailed = true; otaFailedAt = millis(); }
+  vTaskDelete(nullptr);
+}
+
+// Версію STM — на сервер (DataTransfer Nabla/StmFirmware), коли з'явилась або змінилась
+static void stmVersionReport() {
+  static char sent[12] = "";
+  if (!stm.ver[0] || !strcmp(sent, stm.ver) || !stmFresh()) return;
+  if (!getOcppContext() || !getOcppContext()->getConnection().isConnected()) return;
+  strcpy(sent, stm.ver);
+  Serial.printf("STM: прошивка %s\n", sent);
+  String v = sent;
+  sendRequest("DataTransfer", [v]() {
+    auto doc = std::unique_ptr<MicroOcpp::JsonDoc>(new MicroOcpp::JsonDoc(JSON_OBJECT_SIZE(3) + 64));
+    JsonObject r = doc->to<JsonObject>();
+    r["vendorId"] = "Nabla";
+    r["messageId"] = "StmFirmware";
+    r["data"] = v;
+    return doc;
+  }, [](JsonObject) {});
 }
 
 // Нова версія ще «на випробуванні»?
@@ -445,7 +640,17 @@ static void otaGuard() {
 
 static void otaLoop() {
   otaGuard();
+  stmVersionReport();
   if (otaRebootAt && (int32_t)(millis() - otaRebootAt) >= 0) ESP.restart();
+  // STM прошито, ESP не перезапускається — повернути станцію в роботу (MicroOcpp сам цього не робить)
+  if (stmDoneAt && millis() - stmDoneAt > 5000) {
+    stmDoneAt = 0;
+    if (getOcppContext()) {
+      auto c0 = getOcppContext()->getModel().getConnector(0);
+      if (c0) c0->setAvailabilityVolatile(true);
+    }
+    Serial.println("OTA STM: готово — станція знову доступна");
+  }
   // MicroOcpp на час оновлення робить станцію «недоступною» і після невдачі назад не повертає —
   // якщо 3 хв не було нової спроби, повертаємо самі
   if (otaFailedAt && millis() - otaFailedAt > 3UL * 60 * 1000 && otaDl != OTA_DOWNLOADING) {
@@ -479,6 +684,9 @@ static void syncTime() {
 }
 
 void setup() {
+  pinMode(STM_BOOT0_PIN, OUTPUT);           // тримати BOOT0 у 0: STM при перезапуску стартує зі своєї прошивки
+  digitalWrite(STM_BOOT0_PIN, LOW);         // (при ввімкненні живлення не допомагає — потрібен резистор BOOT0→GND)
+  pinMode(STM_NRST_PIN, INPUT);             // NRST не чіпаємо (open-drain лише під час прошивки STM)
   Serial.begin(115200);
   Serial1.begin(115200, SERIAL_8N1, STM_RX_PIN, STM_TX_PIN);
   strip.begin();
