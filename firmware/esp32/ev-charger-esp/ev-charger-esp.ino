@@ -16,7 +16,7 @@
 
 // Версія прошивки: іде в BootNotification (firmwareVersion). Міняти при КОЖНІЙ збірці для оновлення через сервер —
 // за зміною версії MicroOcpp після перезапуску сам надсилає FirmwareStatusNotification «Installed».
-#define FW_VERSION     "1.2.0"
+#define FW_VERSION     "1.2.1"
 
 // PZEM сидить на UART0 (GPIO16/17), а туди ж іде Serial, якщо лог не перенаправлено в USB
 #if !ARDUINO_USB_CDC_ON_BOOT
@@ -138,6 +138,26 @@ static float capA() {
   return a;
 }
 
+// Подія захисту — на сервер (DataTransfer Nabla/GovEvent): після помилки авто видно, що було перед нею.
+// Формат data: "pause v=168.2", "drop v=226.0>215.3", "resume v=181.0", "up a=10 v=221.4"
+static void govEvent(const char *fmt, ...) {
+  char buf[48];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  if (!getOcppContext()) return;
+  String d = buf;
+  sendRequest("DataTransfer", [d]() {
+    auto doc = std::unique_ptr<MicroOcpp::JsonDoc>(new MicroOcpp::JsonDoc(JSON_OBJECT_SIZE(3) + 80));
+    JsonObject r = doc->to<JsonObject>();
+    r["vendorId"] = "Nabla";
+    r["messageId"] = "GovEvent";
+    r["data"] = d;
+    return doc;
+  }, [](JsonObject) {});
+}
+
 // Раз на секунду, після вдалого читання PZEM
 static void govUpdate() {
   const uint32_t now = millis();
@@ -157,6 +177,7 @@ static void govUpdate() {
         gov.stepAt = now;
         gov.holdAt = now ? now : 1;
         Serial.printf("GOV: %.1f V ≥ %.0f В 30 с — продовжуємо: 5 хв на 6 А\n", v, V_RESUME);
+        govEvent("resume v=%.1f", v);
       }
     } else gov.okSince = 0;
     return;
@@ -169,11 +190,13 @@ static void govUpdate() {
     gov.okSince = 0;
     gov.step = 0;
     Serial.printf("GOV: %.1f V < %.0f В — пауза\n", v, V_PAUSE);
+    govEvent("pause v=%.1f", v);
     return;
   }
 
   if (vmax - v > V_DROP && gov.step > 0) {
     Serial.printf("GOV: просідання %.1f → %.1f В — 5 хв на 6 А\n", vmax, v);
+    govEvent("drop v=%.1f>%.1f a=%.0f", vmax, v, STEPS[gov.step]);
     gov.step = 0;
     gov.stepAt = now;
     gov.holdAt = now ? now : 1;
@@ -196,6 +219,7 @@ static void govUpdate() {
     gov.step++;
     gov.stepAt = now;
     Serial.printf("GOV: %.1f V — піднімаємо до %.0f А\n", v, STEPS[gov.step]);
+    govEvent("up a=%.0f v=%.1f", STEPS[gov.step], v);
   }
 }
 

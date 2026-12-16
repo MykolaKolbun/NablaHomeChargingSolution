@@ -784,6 +784,12 @@ namespace OCPPServer.OCPP1._6_Models
                 _tracer.Info("Firmware", $"{stationId}: STM firmware {payload["data"]?.ToString()}", chargePointId: stationId);
                 status = "Accepted";
             }
+            else if (vendorId == "Nabla" && dtMessageId == "GovEvent")
+            {
+                // DIY station: its voltage-sag governor acted (pause / resume / drop / up) — Info, so it is persisted
+                _tracer.Info("Governor", $"{stationId}: {payload["data"]?.ToString()}", chargePointId: stationId);
+                status = "Accepted";
+            }
             else if (vendorId.Replace(" ", "").Contains("wallbox", StringComparison.OrdinalIgnoreCase))
                 status = "UnknownMessageId";   // Supernova sends vendorId "Wall Box Chargers"
             else
